@@ -2,7 +2,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -34,7 +36,7 @@ object Logger {
     lateinit var logger: Log
 }
 
-class P2PManager(val tempDir: String) {
+class P2PManager(val tempDir: String, val sendLost : Boolean){
     internal val forkInfo = mutableMapOf<Int, String>()
 
     @Volatile
@@ -71,10 +73,10 @@ class P2PManager(val tempDir: String) {
         }
     }
 
-    fun fork(): P2PManager? = runBlocking(Dispatchers.IO) {
+    fun fork(sendLost : Boolean): P2PManager? = runBlocking(Dispatchers.IO) {
         return@runBlocking try {
-            val manager = P2PManager(tempDir)
-            channel.sendFork(manager.getICECandidates().encodeToByteArray())
+            val manager = P2PManager(tempDir, sendLost)
+            channel!!.sendFork(manager.getICECandidates().encodeToByteArray())
             while (forkInfo[forkId] == null) {
                 delay(300)
             }
@@ -109,7 +111,7 @@ class P2PManager(val tempDir: String) {
         if (socketIpv6 != null) StunManager.getAddress(socketIpv6, true) else null
     }
 
-    lateinit var channel: P2PChannel
+    var channel: P2PChannel? = null
 
     @Volatile
     var status = ""
@@ -180,10 +182,10 @@ class P2PManager(val tempDir: String) {
                 while (true) {
                     try {
                         if (status == "") {
-                            channel.sendPing()
+                            channel!!.sendPing()
                         } else {
                             for (i in 0 until 5) {
-                                channel.sendPing()
+                                channel!!.sendPing()
                                 delay(100)
                             }
                             break
@@ -193,20 +195,22 @@ class P2PManager(val tempDir: String) {
                         Logger.logger.log { println(e.message ?: "Connection failed") }
                     }
                 }
+                cancel()
             }
             launch {
                 while (status == "") {
-                    status = channel.status
+                    status = channel!!.status
                     delay(500)
                 }
                 Logger.logger.log { println(status) }
+                cancel()
             }
         }
 
         while (true) {
             if (status != "") {
                 keepConnection()
-                return channel
+                return channel!!
             }
             delay(100)
         }
@@ -216,7 +220,7 @@ class P2PManager(val tempDir: String) {
         keepScope = CoroutineScope(Dispatchers.IO).launch {
             while (true) {
                 if (this.isActive) {
-                    channel.sendPing()
+                    channel!!.sendPing()
                     delay(5000)
                 }
             }
@@ -225,6 +229,6 @@ class P2PManager(val tempDir: String) {
 
     fun breakConnection() {
         keepScope.cancel()
-        channel.closeChannel()
+        channel!!.closeChannel()
     }
 }
