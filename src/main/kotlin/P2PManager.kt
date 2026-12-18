@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import kotlin.time.Duration.Companion.seconds
 
 data class ICECandidates(
     val ipv4: InetSocketAddress?,
@@ -19,14 +20,6 @@ data class ICECandidates(
     val localIpv6: InetSocketAddress?,
     val publicKey: String
 )
-
-class TracedDatagramSocket(address: InetSocketAddress?) : DatagramSocket(address) {
-    override fun close() {
-        val exception = Exception("Closed")
-        Logger.logger.log { exception.printStackTrace() }
-        super.close()
-    }
-}
 
 interface Log {
     fun log(lambda: () -> Unit)
@@ -95,12 +88,12 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
     private val myIpv4LocalAddress = StunManager.getLocalAddress(false)
     private val myIpv6LocalAddress = StunManager.getLocalAddress(true)
     private val socketIpv4 = try {
-        TracedDatagramSocket(myIpv4LocalAddress)
+        DatagramSocket(myIpv4LocalAddress)
     } catch (_: Exception) {
         null
     }
     private val socketIpv6 = try {
-        TracedDatagramSocket(myIpv6LocalAddress)
+        DatagramSocket(myIpv6LocalAddress)
     } catch (_: Exception) {
         null
     }
@@ -114,7 +107,7 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
     var channel: P2PChannel? = null
 
     @Volatile
-    var status = ""
+    internal var status = ""
 
     fun getICECandidates(): String {
         return buildString {
@@ -182,10 +175,10 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
                 while (true) {
                     try {
                         if (status == "") {
-                            channel!!.sendPing()
+                            channel!!.rawSend(byteArrayOf())
                         } else {
                             for (i in 0 until 5) {
-                                channel!!.sendPing()
+                                channel!!.rawSend(byteArrayOf())
                                 delay(100)
                             }
                             break
@@ -200,7 +193,7 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
             launch {
                 while (status == "") {
                     status = channel!!.status
-                    delay(500)
+                    delay(250)
                 }
                 Logger.logger.log { println(status) }
                 cancel()
@@ -220,8 +213,8 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
         keepScope = CoroutineScope(Dispatchers.IO).launch {
             while (true) {
                 if (this.isActive) {
-                    channel!!.sendPing()
-                    delay(5000)
+                    channel!!.rawSend(byteArrayOf())
+                    delay(10.seconds)
                 }
             }
         }
