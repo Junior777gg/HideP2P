@@ -4,7 +4,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -29,8 +31,9 @@ object Logger {
     lateinit var logger: Log
 }
 
-class P2PManager(val tempDir: String, val sendLost : Boolean){
+class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Unit) {
     internal val forkInfo = mutableMapOf<Int, String>()
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     @Volatile
     internal var forkId = 0
@@ -66,25 +69,26 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
         }
     }
 
-    fun fork(sendLost : Boolean): P2PManager? = runBlocking(Dispatchers.IO) {
-        return@runBlocking try {
-            val manager = P2PManager(tempDir, sendLost)
-            channel!!.sendFork(manager.getICECandidates().encodeToByteArray())
-            while (forkInfo[forkId] == null) {
-                delay(300)
+    fun fork(sendLost: Boolean, onEnd: () -> Unit): Flow<P2PManager?> {
+        return flow {
+            try {
+                val manager = P2PManager(tempDir, sendLost, onEnd)
+                channel!!.sendFork(manager.getICECandidates().encodeToByteArray())
+                while (forkInfo[forkId] == null) {
+                    delay(300)
+                }
+                val info = forkInfo[forkId]!!
+                forkId++
+                manager.createConnection(getICEFromString(info))
+                Logger.logger.log { println("fork successfully created") }
+                emit(manager)
+            } catch (e: Exception) {
+                Logger.logger.log { println(e.message ?: "fork failed") }
+                emit(null)
             }
-            val info = forkInfo[forkId]!!
-            forkId++
-            manager.createConnection(getICEFromString(info))
-            Logger.logger.log { println("fork successfully created") }
-            manager
-        } catch (e: Exception) {
-            Logger.logger.log { println(e.message ?: "fork failed") }
-            null
         }
     }
 
-    private lateinit var keepScope: Job
     private val myIpv4LocalAddress = StunManager.getLocalAddress(false)
     private val myIpv6LocalAddress = StunManager.getLocalAddress(true)
     private val socketIpv4 = try {
@@ -126,7 +130,7 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
     suspend fun createConnection(iceCandidates: ICECandidates): P2PChannel {
         socketIpv4?.soTimeout = 0
         socketIpv6?.soTimeout = 0
-        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+        scope.launch {
             val peer = PeerCrypto(iceCandidates.publicKey.hexToByteArray())
             try {
                 when {
@@ -144,6 +148,7 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
                                 peer
                             )
                         }
+                        socketIpv4!!.close()
                     }
 
                     iceCandidates.ipv4 != null && myIpv4Address != null -> {
@@ -166,6 +171,7 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
                                 peer
                             )
                         }
+                        socketIpv6!!.close()
                     }
                 }
             } catch (e: Exception) {
@@ -188,7 +194,6 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
                         Logger.logger.log { println(e.message ?: "Connection failed") }
                     }
                 }
-                cancel()
             }
             launch {
                 while (status == "") {
@@ -196,7 +201,6 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
                     delay(250)
                 }
                 Logger.logger.log { println(status) }
-                cancel()
             }
         }
 
@@ -210,7 +214,7 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
     }
 
     internal fun keepConnection() {
-        keepScope = CoroutineScope(Dispatchers.IO).launch {
+        scope.launch {
             while (true) {
                 if (this.isActive) {
                     channel!!.rawSend(byteArrayOf())
@@ -220,8 +224,12 @@ class P2PManager(val tempDir: String, val sendLost : Boolean){
         }
     }
 
-    fun breakConnection() {
-        keepScope.cancel()
+    fun breakConnection(sendDisconnect: Boolean = true) {
+        if (sendDisconnect) {
+            channel!!.senDisconnect()
+        }
+        scope.cancel()
         channel!!.closeChannel()
+        onEnd()
     }
 }
