@@ -1,15 +1,12 @@
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -73,7 +70,7 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         return flow {
             try {
                 val manager = P2PManager(tempDir, sendLost, onEnd)
-                channel!!.sendFork(manager.getICECandidates().encodeToByteArray())
+                internalChannel!!.sendFork(manager.getICECandidates().encodeToByteArray())
                 while (forkInfo[forkId] == null) {
                     delay(300)
                 }
@@ -108,7 +105,8 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         if (socketIpv6 != null) StunManager.getAddress(socketIpv6, true) else null
     }
 
-    var channel: P2PChannel? = null
+    internal var internalChannel: PrivateP2PChannel? = null
+    var channel: PublicP2PChannel? = null
 
     @Volatile
     internal var status = ""
@@ -127,7 +125,19 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         }
     }
 
-    suspend fun createConnection(iceCandidates: ICECandidates): P2PChannel {
+    private fun creteChannel(
+        socket: DatagramSocket,
+        ip: InetSocketAddress,
+        peer: PeerCrypto
+    ): PrivateP2PChannel {
+        return if (sendLost){
+            SafeChannel(tempDir, this@P2PManager, socket, ip, crypto, peer)
+        }else{
+            FastChannel(tempDir, this@P2PManager, socket, ip, crypto, peer)
+        }
+    }
+
+    suspend fun createConnection(iceCandidates: ICECandidates): PublicP2PChannel {
         socketIpv4?.soTimeout = 0
         socketIpv6?.soTimeout = 0
         scope.launch {
@@ -136,40 +146,18 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
                 when {
                     iceCandidates.ipv6 != null && myIpv6Address != null -> {
                         if (iceCandidates.ipv6.hostString != myIpv6Address!!.hostString) {
-                            channel =
-                                P2PChannel(tempDir, socketIpv6!!, iceCandidates.ipv6, this@P2PManager, crypto, peer)
+                            internalChannel = creteChannel( socketIpv6!!, iceCandidates.ipv6, peer)
                         } else {
-                            channel = P2PChannel(
-                                tempDir,
-                                socketIpv6!!,
-                                iceCandidates.localIpv6!!,
-                                this@P2PManager,
-                                crypto,
-                                peer
-                            )
+                            channel = creteChannel( socketIpv6!!, iceCandidates.localIpv6!!, peer)
                         }
                         socketIpv4!!.close()
                     }
 
                     iceCandidates.ipv4 != null && myIpv4Address != null -> {
                         if (iceCandidates.ipv4.hostString != myIpv4Address!!.hostString) {
-                            channel = P2PChannel(
-                                tempDir,
-                                socketIpv4!!,
-                                iceCandidates.ipv4,
-                                this@P2PManager,
-                                crypto,
-                                peer
-                            )
+                            channel = creteChannel( socketIpv4!!, iceCandidates.ipv4, peer)
                         } else {
-                            channel = P2PChannel(
-                                tempDir,
-                                socketIpv4!!,
-                                iceCandidates.localIpv4!!,
-                                this@P2PManager,
-                                crypto,
-                                peer
-                            )
+                            channel = creteChannel( socketIpv4!!, iceCandidates.localIpv4!!, peer)
                         }
                         socketIpv6!!.close()
                     }
@@ -181,10 +169,10 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
                 while (true) {
                     try {
                         if (status == "") {
-                            channel!!.rawSend(byteArrayOf())
+                            internalChannel!!.rawSend(byteArrayOf())
                         } else {
                             for (i in 0 until 5) {
-                                channel!!.rawSend(byteArrayOf())
+                                internalChannel!!.rawSend(byteArrayOf())
                                 delay(100)
                             }
                             break
@@ -197,7 +185,7 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
             }
             launch {
                 while (status == "") {
-                    status = channel!!.status
+                    status = internalChannel!!.status
                     delay(250)
                 }
                 Logger.logger.log { println(status) }
@@ -207,6 +195,7 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         while (true) {
             if (status != "") {
                 keepConnection()
+                channel = internalChannel
                 return channel!!
             }
             delay(100)
@@ -217,7 +206,7 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         scope.launch {
             while (true) {
                 if (this.isActive) {
-                    channel!!.rawSend(byteArrayOf())
+                    internalChannel!!.rawSend(byteArrayOf())
                     delay(10.seconds)
                 }
             }
@@ -226,7 +215,7 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
 
     fun breakConnection(sendDisconnect: Boolean = true) {
         if (sendDisconnect) {
-            channel!!.senDisconnect()
+            internalChannel!!.sendDisconnect()
         }
         scope.cancel()
         channel!!.closeChannel()
