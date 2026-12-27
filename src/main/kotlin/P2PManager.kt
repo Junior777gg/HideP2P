@@ -3,10 +3,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -66,9 +65,8 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         }
     }
 
-    fun fork(sendLost: Boolean, onEnd: () -> Unit): Flow<P2PManager?> {
-        return flow {
-            try {
+    fun fork(sendLost: Boolean, onEnd: () -> Unit): P2PManager? = runBlocking {
+            return@runBlocking try {
                 val manager = P2PManager(tempDir, sendLost, onEnd)
                 internalChannel!!.sendFork(manager.getICECandidates().encodeToByteArray())
                 while (forkInfo[forkId] == null) {
@@ -78,13 +76,13 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
                 forkId++
                 manager.createConnection(getICEFromString(info))
                 Logger.logger.log { println("fork successfully created") }
-                emit(manager)
+                manager
             } catch (e: Exception) {
                 Logger.logger.log { println(e.message ?: "fork failed") }
-                emit(null)
+                null
             }
         }
-    }
+
 
     private val myIpv4LocalAddress = StunManager.getLocalAddress(false)
     private val myIpv6LocalAddress = StunManager.getLocalAddress(true)
@@ -130,9 +128,9 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         ip: InetSocketAddress,
         peer: PeerCrypto
     ): PrivateP2PChannel {
-        return if (sendLost){
+        return if (sendLost) {
             SafeChannel(tempDir, this@P2PManager, socket, ip, crypto, peer)
-        }else{
+        } else {
             FastChannel(tempDir, this@P2PManager, socket, ip, crypto, peer)
         }
     }
@@ -146,24 +144,25 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
                 when {
                     iceCandidates.ipv6 != null && myIpv6Address != null -> {
                         if (iceCandidates.ipv6.hostString != myIpv6Address!!.hostString) {
-                            internalChannel = creteChannel( socketIpv6!!, iceCandidates.ipv6, peer)
+                            internalChannel = creteChannel(socketIpv6!!, iceCandidates.ipv6, peer)
                         } else {
-                            channel = creteChannel( socketIpv6!!, iceCandidates.localIpv6!!, peer)
+                            internalChannel = creteChannel(socketIpv6!!, iceCandidates.localIpv6!!, peer)
                         }
                         socketIpv4!!.close()
                     }
 
                     iceCandidates.ipv4 != null && myIpv4Address != null -> {
                         if (iceCandidates.ipv4.hostString != myIpv4Address!!.hostString) {
-                            channel = creteChannel( socketIpv4!!, iceCandidates.ipv4, peer)
+                            internalChannel = creteChannel(socketIpv4!!, iceCandidates.ipv4, peer)
                         } else {
-                            channel = creteChannel( socketIpv4!!, iceCandidates.localIpv4!!, peer)
+                            internalChannel = creteChannel(socketIpv4!!, iceCandidates.localIpv4!!, peer)
                         }
                         socketIpv6!!.close()
                     }
                 }
             } catch (e: Exception) {
                 Logger.logger.log { println(e.message ?: "Connection failed") }
+                breakConnection(false)
             }
             launch {
                 while (true) {
@@ -180,6 +179,7 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
                         delay(1000)
                     } catch (e: Exception) {
                         Logger.logger.log { println(e.message ?: "Connection failed") }
+                        breakConnection(false)
                     }
                 }
             }
@@ -213,7 +213,7 @@ class P2PManager(val tempDir: String, val sendLost: Boolean, val onEnd: () -> Un
         }
     }
 
-    fun breakConnection(sendDisconnect: Boolean = true) {
+    fun breakConnection(sendDisconnect: Boolean) {
         if (sendDisconnect) {
             internalChannel!!.sendDisconnect()
         }

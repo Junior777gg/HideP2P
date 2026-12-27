@@ -16,24 +16,21 @@ import kotlin.time.Duration.Companion.seconds
 internal class Receiver(
     val firstPacket: Packet,
     val tempDir: String,
-    val sendLost: Boolean,
     val send: (plain: ByteArray) -> Unit,
     val getNew: (counter: Int) -> Unit,
     val onMerge: (counter: Int, message: Message) -> Unit
 ) {
-    /*TODO ДОПИСАТЬ ЗАПРОС АСК, И ОБРАБОТКУ ЗАПРОСА, ПРОВЕРИТЬ КОД, ПРОТЕСТИРОВАТЬ, ВРОДЕ ВСЕ.*/
     val mailbox = Channel<Packet>(Channel.UNLIMITED)
-    private val flag = Channel<Boolean>(Channel.UNLIMITED)
+    private val flag = Channel<Unit>(Channel.UNLIMITED)
     private var attempts = 0
 
     fun start(scope: CoroutineScope, onEnd: () -> Unit) = scope.launch {
-        merger(scope){
+        merger(scope) {
             mailbox.close()
             flag.close()
             onEnd()
         }
-        for (bool in flag) {
-            attempts++
+        for (unit in flag) {
             merger(scope) {
                 mailbox.close()
                 flag.close()
@@ -53,18 +50,20 @@ internal class Receiver(
     }
 
     private fun findLostPackets(numbers: Array<Int>) {
-        val buffer = ByteArray(maxBytesInPacket)
-        val nums = numbers.take(250)
-        val size = nums.size
-        buffer.putInt(firstPacket.id, 8)
-        buffer.putInt(firstPacket.counter, 16)
-        buffer.putInt(size, 20)
-        buffer[25] = LOST_PACKETS.toByte()
+        val nums = numbers.toList().chunked(250)
+        nums.forEach {
+            val size = it.size
+            val buffer = ByteArray(maxBytesInPacket)
+            buffer.putInt(firstPacket.id, 8)
+            buffer.putInt(firstPacket.counter, 16)
+            buffer.putInt(size, 20)
+            buffer[25] = LOST_PACKETS.toByte()
 
-        for ((i, num) in nums.withIndex()) {
-            buffer.putInt(num, headerSize + i * 4)
+            for ((i, num) in it.withIndex()) {
+                buffer.putInt(num, headerSize + i * 4)
+            }
+            send(buffer.copyOfRange(0, size * 4 + headerSize))
         }
-        send(buffer.copyOfRange(0, size * 4 + headerSize))
     }
 
     internal fun merger(scope: CoroutineScope, onEnd: () -> Unit) = scope.launch {
@@ -80,9 +79,9 @@ internal class Receiver(
             tempFile.createNewFile()
             tempFile
         }
-        val raf = if (file != null){
+        val raf = if (file != null) {
             RandomAccessFile(file, "rw")
-        }else{
+        } else {
             null
         }
         try {
@@ -98,15 +97,13 @@ internal class Receiver(
                         raf.write(data)
                         bitset.set(newPacket.number)
                     } catch (_: TimeoutCancellationException) {
-                        if (sendLost) {
-                            val emptyBits = getEmptyBits(bitset, firstPacket.packetCount)
-                            findLostPackets(emptyBits)
-                            continue
-                        } else {
-                            raf!!.close()
-                            file.delete()
+                        attempts++
+                        if (attempts > 3){
                             throw UnsupportedOperationException()
                         }
+                        val emptyBits = getEmptyBits(bitset, firstPacket.packetCount)
+                        findLostPackets(emptyBits)
+                        continue
                     }
                 }
                 raf!!.close()
@@ -134,18 +131,15 @@ internal class Receiver(
             onEnd()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: UnsupportedOperationException) {
-            send(createACK(firstPacket.id, firstPacket.counter))
-            mailbox.close()
-            onEnd()
         } catch (e: Exception) {
             Logger.logger.log { e.printStackTrace() }
             file?.delete()
-            if (attempts < 2) {
+            attempts++
+            if (attempts < 3) {
                 getNew(firstPacket.counter)
-                flag.trySend(false)
+                flag.trySend(Unit)
             } else {
-                onMerge(firstPacket.counter, Error("Couldnt merge data"))
+                onMerge(firstPacket.counter, Error("Couldn't merge data"))
                 send(createACK(firstPacket.id, firstPacket.counter))
                 mailbox.close()
                 onEnd()
@@ -158,7 +152,6 @@ internal class Receiver(
 
 internal class ReceiveGroup(
     val tempDir: String,
-    val sendLost: Boolean,
     val arraySize: Int,
     val id: Int,
     val send: (plain: ByteArray) -> Unit
@@ -166,7 +159,7 @@ internal class ReceiveGroup(
     val mailbox = Channel<Packet>(Channel.UNLIMITED)
     private val receiver = ConcurrentHashMap<Int, Receiver>()
     private val sortedMessages = ConcurrentHashMap<Int, Message>()
-    private val alarms = Channel<Boolean>(Channel.UNLIMITED)
+    private val alarms = Channel<Unit>(Channel.UNLIMITED)
 
     private fun getNew(counter: Int) {
         val buffer = ByteArray(headerSize)
@@ -178,40 +171,33 @@ internal class ReceiveGroup(
 
     fun start(scope: CoroutineScope, onEnd: (messages: Array<Message>) -> Unit) = scope.launch {
         launch {
-            while (isActive) {
-                try {
-                    withTimeout(10.seconds) {
-                        val packet = mailbox.receive()
-                        if (receiver[packet.counter] == null) {
-                            val newReceiver =
-                                Receiver(packet, tempDir, sendLost, send, { getNew(it) }) { counter, message ->
-                                    sortedMessages[counter] = message
-                                }
-                            newReceiver.start(scope) {
-                                alarms.trySend(false)
-                            }
-                            receiver[packet.counter] = newReceiver
-                            newReceiver.mailbox.trySend(packet)
-                        } else {
-                            receiver[packet.counter]!!.mailbox.trySend(packet)
-                        }
+            for (packet in mailbox) {
+                if (packet.packetType == REQUEST_ACK) {
+                    if (sortedMessages.containsKey(packet.counter)) {
+                        send(createACK(id, packet.counter))
+                    } else {
+                        getNew(packet.counter)
                     }
-                }catch (_: TimeoutCancellationException) {
-                    alarms.trySend(true)
+                    continue
+                }
+                if (receiver[packet.counter] == null) {
+                    val newReceiver =
+                        Receiver(packet, tempDir, send, { getNew(it) }) { counter, message ->
+                            sortedMessages[counter] = message
+                        }
+                    newReceiver.start(scope) {
+                        alarms.trySend(Unit)
+                    }
+                    receiver[packet.counter] = newReceiver
+                    newReceiver.mailbox.trySend(packet)
+                } else {
+                    receiver[packet.counter]!!.mailbox.trySend(packet)
                 }
             }
         }
         launch {
             for (alarm in alarms) {
                 when {
-                    alarm -> {
-                        for (counter in 0 until arraySize) {
-                            if (receiver[counter] == null) {
-                                getNew(counter)
-                            }
-                        }
-                    }
-
                     sortedMessages.size == arraySize -> {
                         mailbox.close()
                         alarms.close()

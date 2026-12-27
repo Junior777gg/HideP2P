@@ -8,6 +8,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketException
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
 
@@ -18,11 +19,11 @@ class SafeChannel(
     override val inetSocketAddress: InetSocketAddress,
     override val crypto: LocalCrypto,
     override val peer: PeerCrypto,
-) : PrivateP2PChannel{
+) : PrivateP2PChannel {
     private val rawPackets = Channel<ByteArray>(Channel.UNLIMITED)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val sendGroups = Owner(mutableMapOf<Int, SendGroup>())
-    private val receiveGroups = Owner(mutableMapOf<Int, ReceiveGroup>())
+    private val sendGroups = ConcurrentHashMap<Int, SendGroup>()
+    private val receiveGroups = ConcurrentHashMap<Int, ReceiveGroup>()
     override val receive = Channel<Array<Message>>(Channel.UNLIMITED)
     private val router = Router()
     override var status = ""
@@ -35,32 +36,24 @@ class SafeChannel(
                 for (packet in packets) {
                     try {
                         if (packet.packetType == LOST_PACKETS || packet.packetType == ACK || packet.packetType == GET_NEW) {
-                            sendGroups.execute {
-                                this[packet.id]?.mailbox?.trySend(packet)
-                            }
-                        } else if(packet.packetType == REQUEST_ACK && !receiveGroups.execute { containsKey(packet.id) }) {
+                            sendGroups[packet.id]?.mailbox?.trySend(packet)
+                        } else if (packet.packetType == REQUEST_ACK && !receiveGroups.containsKey(packet.id)) {
                             rawSend(createACK(packet.id, packet.counter))
-                        }else {
+                        } else {
                             val receiveGroup =
-                                if (receiveGroups.execute { containsKey(packet.id) }) {
-                                    receiveGroups.execute { this[packet.id]!! }
+                                if (receiveGroups.containsKey(packet.id)) {
+                                    receiveGroups[packet.id]!!
                                 } else {
-                                    receiveGroups.execute {
-                                        this[packet.id] = ReceiveGroup(
+                                    receiveGroups.putIfAbsent(
+                                        packet.id, ReceiveGroup(
                                             tempDir,
-                                            manager.sendLost,
                                             packet.arraySize,
                                             packet.id
-                                        ) { rawSend(it) }
-                                        this[packet.id]!!.also { group ->
-                                            group.start(scope) {
-                                                scope.launch {
-                                                    receive.trySend(it)
-                                                    receiveGroups.execute {
-                                                        remove(group.id)
-                                                    }
-                                                }
-                                            }
+                                        ) { rawSend(it) })
+                                    receiveGroups[packet.id]!!.also { group ->
+                                        group.start(scope) {
+                                            receive.trySend(it)
+                                            receiveGroups.remove(group.id)
                                         }
                                     }
                                 }
@@ -89,20 +82,18 @@ class SafeChannel(
     }
 
     override suspend fun send(vararg data: Any) {
-        val sendGroup = sendGroups.execute {
+        val sendGroup = sendGroups.let { map ->
             var id = Random.nextInt()
-            while (containsKey(id)) {
+            while (map.containsKey(id)) {
                 id = Random.nextInt()
             }
             SendGroup(id, data) { rawSend(it) }.also {
-                this[id] = it
+                map[id] = it
             }
         }
         sendGroup.start(scope) {
             scope.launch {
-                sendGroups.execute {
-                    remove(sendGroup.id)
-                }
+                sendGroups.remove(sendGroup.id)
             }
         }
     }
@@ -153,8 +144,6 @@ class SafeChannel(
     }
 
     override fun closeChannel() {
-        sendGroups.close()
-        receiveGroups.close()
         router.packets.close()
         socket.close()
         scope.cancel()

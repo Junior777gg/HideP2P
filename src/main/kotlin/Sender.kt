@@ -1,9 +1,11 @@
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.inputStream
 import kotlin.time.Duration.Companion.seconds
@@ -18,10 +20,12 @@ internal class Sender(
     val mailbox = Channel<Packet>(Channel.UNLIMITED)
     fun start(scope: CoroutineScope, onEnd: () -> Unit) {
         scope.launch {
+            var attempt = 0
             try {
                 transfer()
-                launch {
-                    for (packet in mailbox) {
+                while (true) {
+                    try {
+                        val packet = withTimeout(7.seconds) { mailbox.receive() }
                         when (packet.packetType) {
                             LOST_PACKETS -> {
                                 sendLostPackets(packet)
@@ -35,10 +39,14 @@ internal class Sender(
                                 transfer()
                             }
                         }
-
-                    }}
-                launch {
-                    delay(7)
+                    } catch (_: TimeoutCancellationException) {
+                        attempt++
+                        if (attempt > 3) {
+                            return@launch
+                        } else {
+                            sendRequest()
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -76,6 +84,9 @@ internal class Sender(
             val packetCount = (dataSize + maxDataBytes - 1) / maxDataBytes
             for (number in 0 until packetCount) {
                 val size = minOf(maxDataBytes, (dataSize - maxDataBytes * number))
+                if (number % 20 == 0) {
+                    mailbox.trySend(Packet(0, 0, 0, 0, 0, "", 0, byteArrayOf()))
+                }
                 if (nums.isNotEmpty()) {
                     if (!nums.contains(number)) {
                         stream.skipNBytes(size.toLong())
@@ -108,46 +119,47 @@ internal class Sender(
         }
         transfer(nums)
     }
+
+    fun sendRequest() {
+        val buffer = ByteArray(headerSize)
+        buffer.putInt(id, 8)
+        buffer.putInt(counter, 16)
+        buffer[25] = REQUEST_ACK.toByte()
+        send(buffer)
+    }
 }
 
 internal class SendGroup(val id: Int, val data: Array<out Any>, val send: (plain: ByteArray) -> Unit) {
     val mailbox = Channel<Packet>(Channel.UNLIMITED)
-    private val senders = Owner(mutableMapOf<Int, Sender>())
-    private val alarms = Channel<Boolean>(Channel.UNLIMITED)
+    private val senders = ConcurrentHashMap<Int, Sender>()
+    private val alarms = Channel<Unit>(Channel.UNLIMITED)
 
 
     fun start(scope: CoroutineScope, onEnd: () -> Unit) {
         scope.launch {
-            launch {
-                for ((counter, one) in data.withIndex()) {
-                    val sender = Sender(one, data.size, counter, id) { send(it) }.also {
-                        senders.execute { this[counter] = it }
-                    }
-                    sender.start(scope) {
-                        scope.launch {
-                            senders.execute {
-                                remove(sender.counter)
-                            }
-                            alarms.trySend(false)
-                        }
+            for ((counter, one) in data.withIndex()) {
+                val sender = Sender(one, data.size, counter, id) { send(it) }.also {
+                    senders.putIfAbsent(counter, it)
+                }
+                sender.start(scope) {
+                    scope.launch {
+                        alarms.trySend(Unit)
                     }
                 }
             }
             launch {
                 for (packet in mailbox) {
-                    senders.execute {
-                        this[packet.counter]?.mailbox?.trySend(packet)
-                    }
+                    senders[packet.counter]?.mailbox?.trySend(packet)
                 }
             }
             launch {
+                var alarmsCount = 0
                 for (alarm in alarms) {
-                    delay(1.seconds)
+                    alarmsCount++
                     when {
-                        senders.execute { size } == 0 -> {
+                        alarmsCount == data.size -> {
                             mailbox.close()
                             alarms.close()
-                            senders.close()
                             onEnd()
                         }
                     }
