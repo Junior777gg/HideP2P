@@ -11,7 +11,7 @@ implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 ```
 Вся работа с библиотекой сводится к простым шагам:
 1. Создать менеджер
-   '''kotlin
+   ```kotlin
    val manager1 = P2PManager("temp", true){
       println("конец")
    }
