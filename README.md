@@ -37,9 +37,9 @@ implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
    it объект типа Message от которого наследуются Text, Bytes, Files имеющие cоответстующие свойства с данными
 6. Порвать соединение
    ```kotlin
-   manager.breakConnection(false)
+   manager.breakConnection(true)
    ```
-   Где false разрешение уведомить другую сторону о разрыве соединения
+   Где true разрешение уведомить другую сторону о разрыве соединения
 ## Важные ограничения (Что нужно знать)
 ### Мобильный интернет и Symmetric NAT:
 > [!WARNING]  
